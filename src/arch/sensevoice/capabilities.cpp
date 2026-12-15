@@ -31,6 +31,9 @@ void apply_family_invariants(transcribe_model & model) {
     // routes here. No PNC runtime toggle.
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_CANCELLATION, true);
     transcribe::set_feature(&model, TRANSCRIBE_FEATURE_ITN, true);
+    // Vocabulary terms switch the CTC decode to a boosted beam search
+    // (transcribe::CtcBeam).
+    transcribe::set_feature(&model, TRANSCRIBE_FEATURE_VOCABULARY, true);
 }
 
 }  // namespace transcribe::sensevoice

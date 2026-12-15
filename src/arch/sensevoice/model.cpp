@@ -22,6 +22,8 @@
 #include "transcribe-loader.h"
 #include "transcribe-log.h"
 #include "transcribe-meta.h"
+#include "transcribe-phrase-boost.h"
+#include "transcribe-prompting.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -237,6 +239,26 @@ void apply_thread_policy(SenseVoiceSession * cc) {
     transcribe::configure_sched_n_threads(cc->sched, cc->n_threads);
 }
 
+// The phrase-boost automaton for this run's vocabulary, or nullptr when the
+// run has none. Rebuilt only when the terms change.
+static const transcribe::PhraseBoost * vocabulary_boost(SenseVoiceSession *           cc,
+                                                        const SenseVoiceModel *       cm,
+                                                        const transcribe_run_params * params) {
+    std::vector<std::string> terms = transcribe::prompting::terms(params);
+    if (terms.empty()) {
+        return nullptr;
+    }
+    if (terms != cc->boost_terms || cc->boost.empty()) {
+        std::vector<std::vector<int32_t>> phrases;
+        if (!transcribe::prompting::boost_phrases(cm->tok, terms, "sensevoice", phrases, /*all_spellings=*/true)) {
+            return nullptr;
+        }
+        cc->boost.build_depth_scaled(phrases, transcribe::kCtcBoostAlpha);
+        cc->boost_terms = std::move(terms);
+    }
+    return cc->boost.empty() ? nullptr : &cc->boost;
+}
+
 // Greedy CTC decode + public result-hierarchy build for ONE utterance's CTC
 // log-probabilities. Shared by the single-shot path (run) and the batched
 // path (run_batch). `log_probs` is the row-major [T_full, vocab] buffer for
@@ -260,22 +282,31 @@ static transcribe_status decode_and_populate(SenseVoiceSession *           cc,
     const int blank_id = 0;
     cc->token_ids.clear();
     cc->token_ids.reserve(static_cast<size_t>(T_full));
-    int prev_id = -1;
-    for (int t = 0; t < T_full; ++t) {
-        const float * row     = log_probs + static_cast<size_t>(t) * vocab;
-        int           best_id = 0;
-        float         best    = row[0];
-        for (int v = 1; v < vocab; ++v) {
-            if (row[v] > best) {
-                best    = row[v];
-                best_id = v;
-            }
+    // Vocabulary terms: a boosted prefix beam search over the same log-probs.
+    const transcribe::PhraseBoost * boost = vocabulary_boost(cc, cm, params);
+    if (boost != nullptr) {
+        for (const transcribe::CtcBeam::Emission & e :
+             transcribe::ctc_beam_decode(log_probs, T_full, vocab, blank_id, *boost)) {
+            cc->token_ids.push_back(e.token);
         }
-        if (best_id != prev_id) {
-            if (best_id != blank_id) {
-                cc->token_ids.push_back(best_id);
+    } else {
+        int prev_id = -1;
+        for (int t = 0; t < T_full; ++t) {
+            const float * row     = log_probs + static_cast<size_t>(t) * vocab;
+            int           best_id = 0;
+            float         best    = row[0];
+            for (int v = 1; v < vocab; ++v) {
+                if (row[v] > best) {
+                    best    = row[v];
+                    best_id = v;
+                }
             }
-            prev_id = best_id;
+            if (best_id != prev_id) {
+                if (best_id != blank_id) {
+                    cc->token_ids.push_back(best_id);
+                }
+                prev_id = best_id;
+            }
         }
     }
 

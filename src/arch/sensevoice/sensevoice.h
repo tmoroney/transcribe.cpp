@@ -10,12 +10,14 @@
 #include "transcribe-kaldi-fbank.h"
 #include "transcribe-load-common.h"
 #include "transcribe-model.h"
+#include "transcribe-phrase-boost.h"
 #include "transcribe-session.h"
 #include "transcribe-tokenizer.h"
 #include "weights.h"
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct ggml_context;
@@ -55,6 +57,10 @@ struct SenseVoiceSession final : public transcribe_session {
     std::vector<float>   pe_buf;        // [T, d_input]
     std::vector<float>   logits_buf;    // [T, vocab] for greedy CTC
     std::vector<int32_t> token_ids;     // post-collapse / post-blank-strip
+
+    // Vocabulary phrase boosting, rebuilt only when the run's terms change.
+    std::vector<std::string> boost_terms;
+    transcribe::PhraseBoost  boost;
 
     SenseVoiceSession() = default;
     ~SenseVoiceSession() override;

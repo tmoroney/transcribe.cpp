@@ -20,7 +20,8 @@ Probe `transcribe_model_supports()` for the matching feature bit.
 | Canary 180m-flash / 1b-flash / 1b-v2 | | | | yes |
 | Fun-ASR-Nano | yes | | | |
 | MOSS-Transcribe-Diarize | yes | | | |
-| Parakeet (TDT and RNN-T heads) | yes | | | |
+| Parakeet (TDT, RNN-T and CTC heads) | yes | | | |
+| SenseVoice | yes | | | |
 
 Per-model formats and restrictions are in each model doc's **Prompting:**
 note under [`models/`](models/).
@@ -42,8 +43,33 @@ transcript; other letters match as given. Biasing therefore changes which word i
 written, never whether one is, so it cannot invent speech on silence. The
 reported token confidences stay the model's own, and with no terms decoding is
 bit-exact. Terms with characters the tokenizer cannot write are skipped with a
-WARN. Offline runs and batches take terms; streaming ignores them with a WARN,
-and CTC heads do not take them yet.
+WARN. Offline runs and batches take terms; streaming ignores them with a WARN.
+
+## CTC vocabulary
+
+CTC heads (Parakeet CTC, SenseVoice) take the same terms through a prefix beam
+search (beam 4) with the automaton fused in, used only for runs that carry
+terms; without terms decoding stays the greedy collapse, bit-exact. Unlike the
+greedy transducer decoders, the beam can start a term the model is unsure of,
+so the scores follow NeMo's depth scaling: a term's first piece earns 2.0 and
+its k-th later piece earns 2.0 * (2 + ln(k + 1)), so a long term can outweigh
+a common word that sounds the same ("Kaliko" for "calico"). A hypothesis that
+leaves a term unfinished gives the bonus back, so it falls behind the model's
+own reading; during speech, taking blank in the middle of a term also gives
+the unfinished part back, so a term cannot skip the words between its pieces;
+and the beam always keeps the best hypotheses counting only completed terms,
+so the model's own reading is there to fall back on. A CTC head picks each
+piece on its own and may spell a word differently from the tokenizer, so each
+term is also boosted in its other spellings (up to 16, fewest pieces first),
+in both first-letter cases, and in lower case for models that write only lower
+case. The reported token confidences stay the model's own log-probabilities.
+
+On LibriSpeech test-clean with the per-utterance rare-word lists of Le et al.
+(2021), 100 words each, mostly distractors: Parakeet CTC 0.6B goes from 2.03%
+to 1.22% WER (rare words 9.81% to 1.65%, other words 1.07% to 1.17%) and
+SenseVoice Small from 3.70% to 2.42% (rare words 16.79% to 6.08%, other words
+2.09% to 1.97%). Very long lists cost Parakeet CTC some false insertions: at
+1,000 words per utterance, WER on the other words rises to 1.65%.
 
 ## Limits
 

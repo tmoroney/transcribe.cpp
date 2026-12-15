@@ -265,12 +265,14 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
 // argmax; collapse rule "drop adjacent duplicates, then drop blanks"
 // (standard CTC greedy, cf. NeMo GreedyCTCInfer). step_at_emit is the
 // post-collapse encoder-frame index; duration_frames = 1. Same TdtToken
-// result type as the transducer paths.
-transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
-                                    const float *              enc_out,
-                                    int                        T_enc,
-                                    int                        d_enc,
-                                    int                        n_threads,
-                                    std::vector<TdtToken> &    out_tokens);
+// result type as the transducer paths. With vocabulary terms (`boost`
+// non-null and non-empty) the labels come from transcribe::CtcBeam instead.
+transcribe_status decode_ctc_greedy(const HostDecoderWeights &      w,
+                                    const float *                   enc_out,
+                                    int                             T_enc,
+                                    int                             d_enc,
+                                    int                             n_threads,
+                                    std::vector<TdtToken> &         out_tokens,
+                                    const transcribe::PhraseBoost * boost = nullptr);
 
 }  // namespace transcribe::parakeet

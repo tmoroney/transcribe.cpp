@@ -79,5 +79,23 @@ transcribe_status fit_terms_and_context(const Tokenizer &                tok,
                                         const char *                     family,
                                         FittedPrompt &                   out);
 
+// Phrase-boost terms for a SentencePiece model: each term tokenized the way
+// the model writes it (from the start of a word), plus the term with its
+// first letter's case flipped, since sentence position decides that letter.
+// Terms with pieces the model cannot write are skipped with a WARN. Returns
+// false (with a WARN) when the tokenizer cannot encode text at all.
+//
+// `all_spellings` adds the other ways the vocabulary can spell each term
+// (up to a small cap, fewest pieces first). A decoder that conditions on its
+// own output follows the tokenizer's spelling, but a CTC head picks each
+// piece on its own and often spells a word differently ("▁Bo str om" for the
+// tokenizer's "▁B os tro m"); the automaton boosts only the spellings it
+// holds.
+bool boost_phrases(const Tokenizer &                   tok,
+                   const std::vector<std::string> &    terms,
+                   const char *                        family,
+                   std::vector<std::vector<int32_t>> & out,
+                   bool                                all_spellings = false);
+
 }  // namespace prompting
 }  // namespace transcribe

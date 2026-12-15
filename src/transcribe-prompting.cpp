@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
+#include <functional>
 
 namespace transcribe::prompting {
 
@@ -163,6 +165,169 @@ transcribe_status fit_terms_and_context(const Tokenizer &                tok,
     out.n_terms    = kept;
     out.terms_text = render(kept);
     return TRANSCRIBE_OK;
+}
+
+namespace {
+
+// `term` with the case of its first letter flipped ("Postgres" ->
+// "postgres"), or "" when it does not start with an ASCII letter.
+std::string flip_first_letter(const std::string & term) {
+    std::string out = strip(term);
+    if (out.empty()) {
+        return "";
+    }
+    const char c = out[0];
+    if (c >= 'a' && c <= 'z') {
+        out[0] = static_cast<char>(c - 'a' + 'A');
+    } else if (c >= 'A' && c <= 'Z') {
+        out[0] = static_cast<char>(c - 'A' + 'a');
+    } else {
+        return "";
+    }
+    return out;
+}
+
+std::string lower_ascii(const std::string & term) {
+    std::string out = strip(term);
+    for (char & c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+
+// Encodes `text` as the model writes it; false if the tokenizer cannot
+// encode it or any piece is unknown.
+bool encode_term(const Tokenizer & tok, const std::string & text, std::vector<int32_t> & ids) {
+    ids.clear();
+    if (tok.encode_sentencepiece_bpe(text, ids, 0, -1, /*remove_extra_whitespaces=*/true) != TRANSCRIBE_OK) {
+        return false;
+    }
+    for (const int32_t id : ids) {
+        if (tok.is_unknown(id)) {
+            return false;
+        }
+    }
+    return !ids.empty();
+}
+
+// Longest vocabulary piece considered when respelling a term, in bytes.
+constexpr size_t kMaxPieceBytes = 24;
+// Spellings kept per term variant, the tokenizer's own included.
+constexpr size_t kMaxSpellings  = 16;
+
+bool utf8_boundary(const std::string & s, size_t i) {
+    return i >= s.size() || (static_cast<unsigned char>(s[i]) & 0xC0) != 0x80;
+}
+
+// Appends to `out` the spellings of `ids`'s text as other sequences of
+// ordinary vocabulary pieces, fewest pieces first, at most kMaxSpellings in
+// all (`ids` itself is first).
+void add_spellings(const Tokenizer & tok, const std::vector<int32_t> & ids, std::vector<std::vector<int32_t>> & out) {
+    std::string text;
+    for (const int32_t id : ids) {
+        text += tok.token(id);
+    }
+    const size_t        n = text.size();
+    // fewest[i]: fewest pieces that spell text[i, n); SIZE_MAX if none.
+    std::vector<size_t> fewest(n + 1, SIZE_MAX);
+    fewest[n]     = 0;
+    auto piece_at = [&](size_t i, size_t len) {
+        if (!utf8_boundary(text, i + len)) {
+            return -1;
+        }
+        const int id = tok.find(text.substr(i, len));
+        return (id >= 0 && !tok.is_control(id) && !tok.is_unknown(id)) ? id : -1;
+    };
+    for (size_t i = n; i-- > 0;) {
+        for (size_t len = 1; len <= kMaxPieceBytes && i + len <= n; ++len) {
+            if (fewest[i + len] != SIZE_MAX && piece_at(i, len) >= 0) {
+                fewest[i] = std::min(fewest[i], fewest[i + len] + 1);
+            }
+        }
+    }
+    out.push_back(ids);
+    if (fewest[0] == SIZE_MAX) {
+        return;
+    }
+    // Depth-first over spellings with at most `budget` pieces, longest
+    // piece first; budgets grow from the fewest possible.
+    std::vector<int32_t>                cur;
+    size_t                              found = 1;
+    std::function<void(size_t, size_t)> walk  = [&](size_t i, size_t budget) {
+        if (found >= kMaxSpellings) {
+            return;
+        }
+        if (i == n) {
+            if (cur.size() == budget && cur != ids) {
+                out.push_back(cur);
+                ++found;
+            }
+            return;
+        }
+        for (size_t len = std::min(kMaxPieceBytes, n - i); len >= 1; --len) {
+            if (fewest[i + len] == SIZE_MAX || cur.size() + 1 + fewest[i + len] > budget) {
+                continue;
+            }
+            const int id = piece_at(i, len);
+            if (id < 0) {
+                continue;
+            }
+            cur.push_back(id);
+            walk(i + len, budget);
+            cur.pop_back();
+            if (found >= kMaxSpellings) {
+                return;
+            }
+        }
+    };
+    for (size_t budget = fewest[0]; budget <= fewest[0] + 2 && found < kMaxSpellings; ++budget) {
+        walk(0, budget);
+    }
+}
+
+}  // namespace
+
+bool boost_phrases(const Tokenizer &                   tok,
+                   const std::vector<std::string> &    terms,
+                   const char *                        family,
+                   std::vector<std::vector<int32_t>> & out,
+                   bool                                all_spellings) {
+    out.clear();
+    std::vector<int32_t> probe;
+    if (tok.encode_sentencepiece_bpe("a", probe, 0, -1, /*remove_extra_whitespaces=*/true) != TRANSCRIBE_OK) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: this tokenizer cannot encode vocabulary terms; ignoring them", family);
+        return false;
+    }
+    for (const std::string & term : terms) {
+        std::vector<std::vector<int32_t>> variants;
+        std::vector<int32_t>              ids;
+        if (encode_term(tok, term, ids)) {
+            variants.push_back(ids);
+        }
+        const std::string flipped = flip_first_letter(term);
+        if (!flipped.empty() && encode_term(tok, flipped, ids)) {
+            variants.push_back(ids);
+        }
+        if (variants.empty() && encode_term(tok, lower_ascii(term), ids)) {
+            // A model that writes only lower case.
+            variants.push_back(ids);
+        }
+        if (variants.empty()) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                    "%s: vocabulary term '%s' has characters the model cannot write; skipped", family, term.c_str());
+            continue;
+        }
+        for (const std::vector<int32_t> & v : variants) {
+            if (all_spellings) {
+                add_spellings(tok, v, out);
+            } else {
+                out.push_back(v);
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace transcribe::prompting

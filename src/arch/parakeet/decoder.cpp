@@ -1606,12 +1606,13 @@ transcribe_status decode_rnnt_greedy_streaming(const HostDecoderWeights & w,
 // Per-frame: logits[t] = W @ enc[t] + b -> log_softmax -> argmax.
 // Collapse: drop adjacent duplicates ("aaab" -> "ab"), then drop blanks
 // (standard CTC greedy, cf. NeMo GreedyCTCInfer).
-transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
-                                    const float *              enc_out,
-                                    int                        T_enc,
-                                    int                        d_enc,
-                                    int                        n_threads,
-                                    std::vector<TdtToken> &    out_tokens) {
+transcribe_status decode_ctc_greedy(const HostDecoderWeights &      w,
+                                    const float *                   enc_out,
+                                    int                             T_enc,
+                                    int                             d_enc,
+                                    int                             n_threads,
+                                    std::vector<TdtToken> &         out_tokens,
+                                    const transcribe::PhraseBoost * boost) {
     if (enc_out == nullptr || T_enc <= 0 || d_enc <= 0) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -1694,6 +1695,23 @@ transcribe_status decode_ctc_greedy(const HostDecoderWeights & w,
         transcribe::debug::dump_host_f32("dec.ctc.logprobs", logits_all.data(),
                                          static_cast<long long>(logits_all.size()), shape_full, 2,
                                          "decoder.ctc.logprobs");
+    }
+
+    // Vocabulary terms: a boosted prefix beam search over the same
+    // log-probs, with the same token fields as the greedy collapse below.
+    if (boost != nullptr && !boost->empty()) {
+        for (const transcribe::CtcBeam::Emission & e :
+             transcribe::ctc_beam_decode(logits_all.data(), T_enc, n_classes, blank_id, *boost)) {
+            TdtToken tok;
+            tok.id              = e.token;
+            tok.p               = std::exp(e.log_prob);
+            tok.step_at_emit    = e.frame;
+            tok.duration_frames = 1;
+            out_tokens.push_back(tok);
+        }
+        log_msg(TRANSCRIBE_LOG_LEVEL_DEBUG, "decoder (ctc, vocabulary beam): T_enc=%d  proj=%.1f ms  emitted=%d", T_enc,
+                t_proj_us / 1000.0, static_cast<int>(out_tokens.size()));
+        return TRANSCRIBE_OK;
     }
 
     // Greedy collapse: drop runs of identical labels, then drop blanks.
