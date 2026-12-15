@@ -566,21 +566,31 @@ transcribe_status Tokenizer::encode_sentencepiece_bpe(const std::string &    tex
     // Mergeable pieces in range; a lower id is a higher merge priority (a
     // SentencePiece BPE score is minus the merge rank, and pieces are stored
     // in rank order). Control / unknown pieces never match text.
-    constexpr int32_t                        k_type_unknown = 2;
-    constexpr int32_t                        k_type_control = 3;
-    std::unordered_map<std::string, int32_t> pieces;
-    int32_t                                  unk = -1;
-    for (int id = lo; id < hi; ++id) {
-        const std::string & piece = tokens_[static_cast<size_t>(id)];
-        const int32_t       type  = token_type_.empty() ? 1 : token_type_[static_cast<size_t>(id)];
-        if (type == k_type_unknown || piece == "<unk>") {
-            unk = unk < 0 ? id : unk;
-            continue;
+    std::shared_ptr<const BpePieces> range;
+    {
+        std::lock_guard<std::mutex>        lock(bpe_cache_->mutex);
+        std::shared_ptr<const BpePieces> & slot = bpe_cache_->by_range[{ lo, hi }];
+        if (!slot) {
+            constexpr int32_t k_type_unknown = 2;
+            constexpr int32_t k_type_control = 3;
+            auto              built          = std::make_shared<BpePieces>();
+            for (int id = lo; id < hi; ++id) {
+                const std::string & piece = tokens_[static_cast<size_t>(id)];
+                const int32_t       type  = token_type_.empty() ? 1 : token_type_[static_cast<size_t>(id)];
+                if (type == k_type_unknown || piece == "<unk>") {
+                    built->unk = built->unk < 0 ? id : built->unk;
+                    continue;
+                }
+                if (type != k_type_control && !piece.empty()) {
+                    built->pieces.emplace(piece, id);
+                }
+            }
+            slot = std::move(built);
         }
-        if (type != k_type_control && !piece.empty()) {
-            pieces.emplace(piece, id);
-        }
+        range = slot;
     }
+    const std::unordered_map<std::string, int32_t> & pieces = range->pieces;
+    int32_t                                          unk    = range->unk;
     if (unk < 0) {
         unk = unk_id_;
     }
@@ -863,6 +873,7 @@ transcribe_status Tokenizer::load(const gguf_context * gguf) {
     }
 
     // Required: tokens array. Same Absent/BadType semantics.
+    bpe_cache_ = std::make_shared<BpeCache>();  // the vocabulary changes
     switch (read_string_array_kv(gguf, "tokenizer.ggml.tokens", tokens_)) {
         case KvResult::Absent:
         case KvResult::BadType:
@@ -1014,6 +1025,7 @@ transcribe_status install_decode_only_vocab(std::vector<std::string> &          
 
 transcribe_status Tokenizer::load_decode_only_gpt2(std::vector<std::string>   tokens,
                                                    const DecodeOnlySpecials & specials) {
+    bpe_cache_ = std::make_shared<BpeCache>();  // the vocabulary changes
     if (auto st = install_decode_only_vocab(tokens_, piece_to_id_, std::move(tokens)); st != TRANSCRIBE_OK) {
         return st;
     }
@@ -1035,6 +1047,7 @@ transcribe_status Tokenizer::load_decode_only_gpt2(std::vector<std::string>   to
 
 transcribe_status Tokenizer::load_decode_only_raw_bytes(std::vector<std::string>   tokens,
                                                         const DecodeOnlySpecials & specials) {
+    bpe_cache_ = std::make_shared<BpeCache>();  // the vocabulary changes
     if (auto st = install_decode_only_vocab(tokens_, piece_to_id_, std::move(tokens)); st != TRANSCRIBE_OK) {
         return st;
     }

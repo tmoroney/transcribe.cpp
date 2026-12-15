@@ -26,6 +26,9 @@
 #include "transcribe.h"
 
 #include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -295,6 +298,22 @@ class Tokenizer {
     // not appear in any Qwen byte-level BPE token, so collisions are
     // impossible.
     std::unordered_map<std::string, int32_t> merge_rank_;
+
+    // encode_sentencepiece_bpe's mergeable pieces for an id range, built on
+    // first use and shared by copies of the tokenizer; a term list encodes
+    // hundreds of short strings, each of which would otherwise rebuild a
+    // vocabulary-sized map.
+    struct BpePieces {
+        std::unordered_map<std::string, int32_t> pieces;
+        int32_t                                  unk = -1;
+    };
+
+    struct BpeCache {
+        std::mutex                                                      mutex;
+        std::map<std::pair<int, int>, std::shared_ptr<const BpePieces>> by_range;
+    };
+
+    std::shared_ptr<BpeCache> bpe_cache_ = std::make_shared<BpeCache>();
 
     int unk_id_   = -1;
     int bos_id_   = -1;
